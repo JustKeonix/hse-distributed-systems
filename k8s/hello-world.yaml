@@ -1,0 +1,33 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hello-world
+  namespace: student-04
+spec:
+  selector:
+    matchLabels:
+      app: hello-world
+  template:
+    metadata:
+      labels:
+        app: hello-world
+    spec:
+      containers:
+        - name: http-echo
+          image: hashicorp/http-echo:1.0.0
+          args: ["-text=Hello world"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hello-world
+  namespace: student-04
+spec:
+  type: ClusterIP
+  externalIPs:
+    - 172.16.2.43
+  selector:
+    app: hello-world
+  ports:
+    - port: 80
+      targetPort: 5678
