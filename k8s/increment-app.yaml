@@ -1,0 +1,123 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pg-secret
+  namespace: student-04
+stringData:
+  PGUSER: "app"
+  PGPASSWORD: "app"
+  PGDATABASE: "app"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: student-04
+spec:
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:19-alpine
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: pg-secret
+                  key: PGUSER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: pg-secret
+                  key: PGPASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: pg-secret
+                  key: PGDATABASE
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: student-04
+spec:
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: increment-app
+  namespace: student-04
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: increment-app
+  template:
+    metadata:
+      labels:
+        app: increment-app
+    spec:
+      containers:
+        - name: app
+          image: ghcr.io/justkeonix/hse-distributed-systems:latest
+          env:
+            - name: PGHOST
+              value: postgres
+          envFrom:
+            - secretRef:
+                name: pg-secret
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: increment-app
+  namespace: student-04
+spec:
+  selector:
+    app: increment-app
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: increment-app
+  namespace: student-04
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: increment.student-04.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: increment-app
+                port:
+                  number: 80
