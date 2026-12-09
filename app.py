@@ -1,65 +1,95 @@
 import logging
 import psycopg  # connection settings come from PGHOST, PGUSER, PGPASSWORD, PGDATABASE env vars
-from flask import Flask, request
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from psycopg_pool import ConnectionPool, PoolTimeout
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
-app = Flask(__name__)
+
+app = FastAPI()
+db_pool = ConnectionPool(min_size=1, max_size=4, timeout=2.0, kwargs={"autocommit": True})
 
 
 @app.get("/livez")
-def livez():
+async def liveness_check():
     return {"status": "ok"}
 
 
 @app.get("/readyz")
-def readyz():
+async def readiness_check():
     try:
-        with psycopg.connect(connect_timeout=2) as conn:
-            conn.execute("SELECT 1")
+        db_conn = await psycopg.AsyncConnection.connect(connect_timeout=2, autocommit=True)
+        async with db_conn:
+            await db_conn.execute("SELECT 1")
         return {"status": "ok"}
-    except psycopg.Error as e:
-        logging.error("Readiness check failed: %s", e)
-        return {"status": "not ready"}, 503
+    except psycopg.Error as db_error:
+        logging.error("Readiness check failed: %s", db_error)
+        return JSONResponse({"status": "not ready"}, status_code=503)
 
 
 @app.post("/")
-def increment():
-    n = request.get_json(force=True)["number"]
+def increment_number(request_body: dict):
+    received_number = request_body["number"]
+    next_number = received_number + 1
 
-    with psycopg.connect() as conn:
-        saved = conn.execute(
-            "INSERT INTO processed_numbers (number) VALUES (%s) ON CONFLICT DO NOTHING", (n,)
-        ).rowcount
-        next_found = conn.execute(
-            "SELECT 1 FROM processed_numbers WHERE number = %s", (n + 1,)
-        ).fetchone()
-
-        if not saved:  # exception #1
-            conn.execute(
-                "INSERT INTO error_log (number, error) VALUES (%s, 'ALREADY_RECEIVED')", (n,)
+    try:
+        with db_pool.connection() as db_conn:
+            was_inserted = (
+                    db_conn.execute(
+                        """
+                        INSERT INTO processed_numbers (number)
+                        SELECT %(received_number)s
+                            WHERE NOT EXISTS (
+                        SELECT * FROM processed_numbers WHERE number = %(next_number)s
+                            )
+                        ON CONFLICT DO NOTHING
+                        """,
+                        {"received_number": received_number, "next_number": next_number},
+                    ).rowcount
+                    == 1
             )
-            logging.warning("Rejected number=%s: already received", n)
-            return {"error": "number already received"}, 409
 
-        if next_found:  # exception #2
-            conn.rollback()  # undo saving n
-            conn.execute(
-                "INSERT INTO error_log (number, error) VALUES (%s, 'ONE_LESS_THAN_PROCESSED')", (n,)
+            if was_inserted:
+                logging.info("Processed number=%s -> result=%s", received_number, next_number)
+                return {"result": next_number}
+
+            already_processed = (
+                    db_conn.execute(
+                        "SELECT number FROM processed_numbers WHERE number = %(received_number)s",
+                        {"received_number": received_number},
+                    ).fetchone()
+                    is not None
             )
-            logging.warning("Rejected number=%s: one less than processed (%s)", n, n + 1)
-            return {"error": "number is one less than a processed number"}, 409
 
-        logging.info("Processed number=%s -> result=%s", n, n + 1)
-        return {"result": n + 1}
+            if already_processed:
+                error_code = "ALREADY_RECEIVED"
+                error_message = "number already received"
+            else:
+                error_code = "ONE_LESS_THAN_PROCESSED"
+                error_message = "number is one less than a processed number"
+
+            db_conn.execute(
+                "INSERT INTO error_log (number, error) VALUES (%(received_number)s, %(error_code)s)",
+                {"received_number": received_number, "error_code": error_code},
+            )
+            logging.warning("Rejected number=%s: %s", received_number, error_message)
+            return JSONResponse({"error": error_message}, status_code=409)
+    except PoolTimeout:
+        logging.warning("Overloaded (DB pool exhausted) for number=%s", received_number)
+        return JSONResponse(
+            {"error": "server overloaded"},
+            status_code=503,
+            headers={"Retry-After": "1"},
+        )
 
 
-# Create the two tables on startup (serialized across replicas)
-with psycopg.connect() as conn:
-    conn.execute("SELECT pg_advisory_xact_lock(1)")
-    conn.execute("CREATE TABLE IF NOT EXISTS processed_numbers (number INTEGER PRIMARY KEY)")
-    conn.execute("CREATE TABLE IF NOT EXISTS error_log (number INTEGER, error TEXT)")
+# Create the two tables on startup (lock ID 1 serializes concurrent replicas)
+with db_pool.connection() as db_conn, db_conn.transaction():
+    db_conn.execute("SELECT pg_advisory_xact_lock(1)")
+    db_conn.execute("CREATE TABLE IF NOT EXISTS processed_numbers (number INTEGER PRIMARY KEY)")
+    db_conn.execute("CREATE TABLE IF NOT EXISTS error_log (number INTEGER, error TEXT)")
 logging.info("Database tables ready")
