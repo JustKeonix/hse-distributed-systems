@@ -1,10 +1,9 @@
 import logging
-from contextlib import asynccontextmanager
-import psycopg  # connection settings come from PGHOST, PGUSER, PGPASSWORD, PGDATABASE env vars
-from async_batcher import AsyncBatcher
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
-from psycopg_pool import AsyncConnectionPool
+import os
+import threading
+import httpx
+from flask import Flask, request
+from psycopg_pool import ConnectionPool
 
 logging.basicConfig(
     level=logging.INFO,
@@ -12,106 +11,87 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 
-POOL_SIZE = 16  # 4 replicas * 16 = 64 connections (under Postgres default max_connections=100)
+POD_COUNT = 4
+NUMBERS_PER_CHUNK = 1000
+CURRENT_POD_ID = int(os.environ["HOSTNAME"].rsplit("-", 1)[-1])
 
-ERROR_MESSAGES = {
-    "ALREADY_RECEIVED": "number already received",
-    "ONE_LESS_THAN_PROCESSED": "number is one less than a processed number",
-}
+app = Flask(__name__)
+peer_http_client = httpx.Client(timeout=60.0)
+db_pool = ConnectionPool(max_size=16, kwargs={"autocommit": True})
+seen_numbers_lock = threading.Lock()
 
-db_pool = AsyncConnectionPool(
-    min_size=POOL_SIZE,
-    max_size=POOL_SIZE,
-    open=False,
-    kwargs={"autocommit": True},
-)
+# Create dumb tables (no PRIMARY KEY / constraints) and reload this pod's owned numbers on startup
+with db_pool.connection() as db_conn, db_conn.transaction():
+    db_conn.execute("SELECT pg_advisory_xact_lock(1)")
+    db_conn.execute("CREATE TABLE IF NOT EXISTS processed_numbers (number INTEGER)")
+    db_conn.execute("CREATE TABLE IF NOT EXISTS error_log (number INTEGER, error TEXT)")
 
-
-async def process_batch(numbers: list[int]):
-    # Sort ascending by number so concurrent batches lock keys in the same order (no deadlocks).
-    # Keep original index so each response maps back to the right HTTP caller.
-    indexed_numbers = sorted(enumerate(numbers), key=lambda item: item[1])
-    responses = [None] * len(numbers)
-
-    async with db_pool.connection() as db_conn:
-        # Pass 1: PG 19 ON CONFLICT DO SELECT + PG 18 RETURNING old handles all 3 outcomes in 1 round trip
-        cursors = []
-        async with db_conn.pipeline():
-            for index, number in indexed_numbers:
-                cursor = await db_conn.execute(
-                    t"""
-                    INSERT INTO processed_numbers (number)
-                    SELECT {number}
-                    WHERE EXISTS (SELECT 1 FROM processed_numbers WHERE number = {number})
-                       OR NOT EXISTS (SELECT 1 FROM processed_numbers WHERE number = {number + 1})
-                    ON CONFLICT (number) DO SELECT
-                    RETURNING CASE WHEN old.number IS NULL THEN 'OK' ELSE 'ALREADY_RECEIVED' END
-                    """
-                )
-                cursors.append((index, number, cursor))
-
-        rejected = []
-        for index, number, cursor in cursors:
-            row = await cursor.fetchone()
-            outcome = row[0] if row else "ONE_LESS_THAN_PROCESSED"
-
-            if outcome == "OK":
-                responses[index] = {"result": number + 1}
-                continue
-
-            error_message = ERROR_MESSAGES[outcome]
-            rejected.append((number, outcome))
-            logging.warning("Rejected number=%s: %s", number, error_message)
-            responses[index] = JSONResponse({"error": error_message}, status_code=409)
-
-        # Pass 2: log any rejected numbers in 1 pipelined round trip
-        if rejected:
-            async with db_conn.pipeline():
-                for number, error_code in rejected:
-                    await db_conn.execute(
-                        t"INSERT INTO error_log (number, error) VALUES ({number}, {error_code})"
-                    )
-
-    return responses
+with db_pool.connection() as db_conn:
+    owned_rows = db_conn.execute(
+        t"""
+        SELECT number FROM processed_numbers
+        WHERE (number / {NUMBERS_PER_CHUNK}) % {POD_COUNT} = {CURRENT_POD_ID}
+        """
+    ).fetchall()
+seen_numbers = {row[0] for row in owned_rows}
+logging.info("Pod %s ready (%s numbers loaded)", CURRENT_POD_ID, len(seen_numbers))
 
 
-batcher = AsyncBatcher.from_callable(
-    process_batch, max_batch_size=64, max_queue_time=0.005, concurrency=POOL_SIZE
-)
+def owner_pod_id(number: int) -> int:
+    return (number // NUMBERS_PER_CHUNK) % POD_COUNT
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    await db_pool.open()
-    async with db_pool.connection() as db_conn, db_conn.transaction():
-        await db_conn.execute("SELECT pg_advisory_xact_lock(1)")
-        await db_conn.execute("CREATE TABLE IF NOT EXISTS processed_numbers (number INTEGER PRIMARY KEY)")
-        await db_conn.execute("CREATE TABLE IF NOT EXISTS error_log (number INTEGER, error TEXT)")
-    logging.info("Database tables ready")
-    async with batcher:
-        yield
-    await db_pool.close()
+def peer_pod_url(pod_id: int) -> str:
+    return f"http://increment-app-{pod_id}.increment-app:8080"
 
 
-app = FastAPI(lifespan=lifespan)
+def is_number_processed(number: int) -> bool:
+    target_pod_id = owner_pod_id(number)
+    if target_pod_id == CURRENT_POD_ID:
+        return number in seen_numbers
+    # Boundary case (e.g. 999 -> ask the next pod if it has 1000)
+    response = peer_http_client.get(f"{peer_pod_url(target_pod_id)}/has/{number}")
+    return response.json()["exists"]
 
 
-@app.get("/livez")
-async def liveness_check():
-    return {"status": "ok"}
-
-
-@app.get("/readyz")
-async def readiness_check():
-    try:
-        async with await psycopg.AsyncConnection.connect(connect_timeout=5) as db_conn:
-            await db_conn.execute("SELECT 1")
-        return {"status": "ok"}
-    except psycopg.Error as db_error:
-        logging.error("Readiness check failed: %s", db_error)
-        return JSONResponse({"status": "not ready"}, status_code=503)
+@app.get("/has/<int:number>")
+def has_number(number: int):
+    return {"exists": number in seen_numbers}
 
 
 @app.post("/")
-async def increment_number(request_body: dict):
-    return await batcher.process(request_body["number"])
+def increment_number():
+    received_number = request.get_json()["number"]
+    target_pod_id = owner_pod_id(received_number)
+
+    if target_pod_id != CURRENT_POD_ID:
+        peer_response = peer_http_client.post(
+            f"{peer_pod_url(target_pod_id)}/",
+            json={"number": received_number},
+        )
+        return peer_response.json(), peer_response.status_code
+
+    next_number = received_number + 1
+
+    with seen_numbers_lock:
+        if received_number in seen_numbers:
+            error_code = "ALREADY_RECEIVED"
+            error_message = "number already received"
+        elif is_number_processed(next_number):
+            error_code = "ONE_LESS_THAN_PROCESSED"
+            error_message = "number is one less than a processed number"
+        else:
+            seen_numbers.add(received_number)
+            error_code = None
+
+    if error_code:
+        with db_pool.connection() as db_conn:
+            db_conn.execute(
+                t"INSERT INTO error_log (number, error) VALUES ({received_number}, {error_code})"
+            )
+        logging.warning("Rejected number=%s: %s", received_number, error_message)
+        return {"error": error_message}, 409
+
+    with db_pool.connection() as db_conn:
+        db_conn.execute(t"INSERT INTO processed_numbers (number) VALUES ({received_number})")
+    return {"result": next_number}
