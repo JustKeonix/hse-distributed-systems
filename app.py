@@ -1,7 +1,7 @@
 import logging
 import os
 import threading
-import httpx
+import urllib3
 from flask import Flask, request
 from psycopg_pool import ConnectionPool
 
@@ -16,7 +16,7 @@ NUMBERS_PER_CHUNK = 1000
 CURRENT_POD_ID = int(os.environ["HOSTNAME"].rsplit("-", 1)[-1])
 
 app = Flask(__name__)
-peer_http_client = httpx.Client(timeout=60.0)
+peer_http_client = urllib3.PoolManager(maxsize=100, timeout=60.0)
 db_pool = ConnectionPool(max_size=16, kwargs={"autocommit": True})
 seen_numbers_lock = threading.Lock()
 
@@ -50,7 +50,7 @@ def is_number_processed(number: int) -> bool:
     if target_pod_id == CURRENT_POD_ID:
         return number in seen_numbers
     # Boundary case (e.g. 999 -> ask the next pod if it has 1000)
-    response = peer_http_client.get(f"{peer_pod_url(target_pod_id)}/has/{number}")
+    response = peer_http_client.request("GET", f"{peer_pod_url(target_pod_id)}/has/{number}")
     return response.json()["exists"]
 
 
@@ -65,11 +65,12 @@ def increment_number():
     target_pod_id = owner_pod_id(received_number)
 
     if target_pod_id != CURRENT_POD_ID:
-        peer_response = peer_http_client.post(
+        peer_response = peer_http_client.request(
+            "POST",
             f"{peer_pod_url(target_pod_id)}/",
             json={"number": received_number},
         )
-        return peer_response.json(), peer_response.status_code
+        return peer_response.json(), peer_response.status
 
     next_number = received_number + 1
 
