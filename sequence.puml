@@ -5,70 +5,56 @@ skinparam shadowing false
 skinparam sequenceMessageAlign center
 skinparam BoxPadding 14
 
-<style>
-sequenceDiagram {
-  participant {
-    Padding 14
-  }
-}
-</style>
-
 participant "Client" as C
-participant "Traefik\n(Ingress)" as T
+participant "Load Balancer" as LB
 
-box "StatefulSet 4 replicas" #F5F8FC
-  participant "pod[i]\n(receiver)" as R
-  participant "pod[k]\n(owner of n)" as O
-  participant "pod[(k+1)%4]\n(next shard)" as N
+box "Application Servers (4 replicas: 0..3)" #F8FAFC
+  participant "Receiver\n(replica i)" as R
+  participant "Owner\n(replica k)" as O
+  participant "Next Shard\n(replica (k+1)%4)" as N
 end box
 
-database "PostgreSQL\n(no PK / row locks)" as DB
+database "Database" as DB
 
-== Handling POST / {"number": n} ==
+== Request Handling ==
 
-C -> T : POST / {"number": n}
-T -> R : route to pod i
-activate R
-R -> R : k = (n // 1000) % 4
+C -> LB : POST {"number": n}
+LB -> R : forward request
+R -> R : k = owner(n) = (n // 1000) % 4
 
-opt i != k (forward to owner)
-  R -> O : POST / {"number": n}
+opt i != k
+  R -> O : POST {"number": n}
 end
-activate O
 
-critical seen_numbers_lock
-  O -> O : check n in seen_numbers
-  opt n not seen and boundary (n % 1000 == 999)
+critical per-replica lock
+  O -> O : check n in local set
+  opt n not found and owner(n + 1) != k
     O -> N : GET /has/{n + 1}
-    activate N
-    N --> O : {"exists": bool}
-    deactivate N
+    N --> O : exists (true / false)
   end
-  O -> O : check (n + 1) locally if non-boundary\nif valid: seen_numbers.add(n)
+  O -> O : if same shard, check n + 1 locally\nif valid, add n to local set
 end
 
-alt n already seen (exception #1)
-  O -> DB : INSERT INTO error_log\n(n, 'ALREADY_RECEIVED')
-  rnote right of O #FFF5F5 : 409 "number already received"
-else n + 1 already processed (exception #2)
-  O -> DB : INSERT INTO error_log\n(n, 'ONE_LESS_THAN_PROCESSED')
-  rnote right of O #FFF5F5 : 409 "one less than a processed number"
+alt n found (exception #1)
+  O -> DB : INSERT INTO error_log (number, error)\nVALUES (n, 'ALREADY_RECEIVED')
+  rnote right of O : 409 "number already received"
+else n + 1 found (exception #2)
+  O -> DB : INSERT INTO error_log (number, error)\nVALUES (n, 'ONE_LESS_THAN_PROCESSED')
+  rnote right of O : 409 "number is one less than a processed number"
 else valid
-  O -> DB : INSERT INTO processed_numbers (n)
-  rnote right of O #F0FDF4 : 200 {"result": n + 1}
+  O -> DB : INSERT INTO processed_numbers (number)\nVALUES (n)
+  rnote right of O : 200 {"result": n + 1}
 end
 
 opt i != k
-  O --> R : HTTP 200 / 409
+  O --> R : response
 end
-deactivate O
-R --> T : HTTP 200 / 409
-deactivate R
-T --> C : HTTP 200 / 409
+R --> LB : response
+LB --> C : response
 
-== Pod Startup / Recovery (each pod p in 0..3) ==
+== Replica Startup (each replica p in 0..3) ==
 
-O -> DB : CREATE TABLE IF NOT EXISTS processed_numbers / error_log\nSELECT number FROM processed_numbers\nWHERE (number / 1000) % 4 = p
-DB --> O : owned rows -> load into seen_numbers
+O -> DB : SELECT number FROM processed_numbers\nWHERE (number / 1000) % 4 = p
+DB --> O : owned numbers (loaded into memory)
 
 @enduml
