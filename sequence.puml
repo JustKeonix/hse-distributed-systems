@@ -1,26 +1,74 @@
 @startuml sequence
 title Sequence Diagram
+hide footbox
+skinparam shadowing false
+skinparam sequenceMessageAlign center
+skinparam BoxPadding 14
+
+<style>
+sequenceDiagram {
+  participant {
+    Padding 14
+  }
+}
+</style>
 
 participant "Client" as C
-participant "Web Server" as W
-participant "Application Server" as A
-database "Database" as DB
+participant "Traefik\n(Ingress)" as T
 
-C -> W : POST {"number": n}
-W -> A : forward request
-A -> DB : SELECT number FROM processed_numbers\nWHERE number IN (n, n + 1)
-DB --> A : matching rows
+box "StatefulSet 4 replicas" #F5F8FC
+  participant "pod[i]\n(receiver)" as R
+  participant "pod[k]\n(owner of n)" as O
+  participant "pod[(k+1)%4]\n(next shard)" as N
+end box
 
-alt n found (exception #1)
-  A -> DB : INSERT INTO error_log (number, error)\nVALUES (n, 'ALREADY_RECEIVED')
-  A --> W : error "number already received"
-else n + 1 found (exception #2)
-  A -> DB : INSERT INTO error_log (number, error)\nVALUES (n, 'ONE_LESS_THAN_PROCESSED')
-  A --> W : error "number is one less than a processed number"
-else no match
-  A -> DB : INSERT INTO processed_numbers (number)\nVALUES (n)
-  A --> W : n + 1
+database "PostgreSQL\n(no PK / row locks)" as DB
+
+== Handling POST / {"number": n} ==
+
+C -> T : POST / {"number": n}
+T -> R : route to pod i
+activate R
+R -> R : k = (n // 1000) % 4
+
+opt i != k (forward to owner)
+  R -> O : POST / {"number": n}
+end
+activate O
+
+critical seen_numbers_lock
+  O -> O : check n in seen_numbers
+  opt n not seen and boundary (n % 1000 == 999)
+    O -> N : GET /has/{n + 1}
+    activate N
+    N --> O : {"exists": bool}
+    deactivate N
+  end
+  O -> O : check (n + 1) locally if non-boundary\nif valid: seen_numbers.add(n)
 end
 
-W --> C : response
+alt n already seen (exception #1)
+  O -> DB : INSERT INTO error_log\n(n, 'ALREADY_RECEIVED')
+  rnote right of O #FFF5F5 : 409 "number already received"
+else n + 1 already processed (exception #2)
+  O -> DB : INSERT INTO error_log\n(n, 'ONE_LESS_THAN_PROCESSED')
+  rnote right of O #FFF5F5 : 409 "one less than a processed number"
+else valid
+  O -> DB : INSERT INTO processed_numbers (n)
+  rnote right of O #F0FDF4 : 200 {"result": n + 1}
+end
+
+opt i != k
+  O --> R : HTTP 200 / 409
+end
+deactivate O
+R --> T : HTTP 200 / 409
+deactivate R
+T --> C : HTTP 200 / 409
+
+== Pod Startup / Recovery (each pod p in 0..3) ==
+
+O -> DB : CREATE TABLE IF NOT EXISTS processed_numbers / error_log\nSELECT number FROM processed_numbers\nWHERE (number / 1000) % 4 = p
+DB --> O : owned rows -> load into seen_numbers
+
 @enduml
