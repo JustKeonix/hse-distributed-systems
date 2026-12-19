@@ -92,6 +92,8 @@ kind: Service
 metadata:
   name: increment-app
   namespace: student-04
+  annotations:
+    traefik.ingress.kubernetes.io/service.serversscheme: h2c
 spec:
   clusterIP: None
   selector:

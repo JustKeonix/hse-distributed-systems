@@ -1,7 +1,7 @@
 import logging
 import os
 import threading
-import urllib3
+import urllib3_future as urllib3
 from flask import Flask, request
 from psycopg_pool import ConnectionPool
 
@@ -16,7 +16,11 @@ NUMBERS_PER_CHUNK = 1000
 CURRENT_POD_ID = int(os.environ["HOSTNAME"].rsplit("-", 1)[-1])
 
 app = Flask(__name__)
-peer_http_client = urllib3.PoolManager(maxsize=100, timeout=60.0)
+peer_http_client = urllib3.PoolManager(
+    maxsize=10,
+    timeout=60.0,
+    disabled_svn={urllib3.HttpVersion.h11},
+)
 db_pool = ConnectionPool(max_size=16, kwargs={"autocommit": True})
 seen_numbers_lock = threading.Lock()
 
